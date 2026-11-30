@@ -216,7 +216,7 @@ memory_hardening/
 
 ## Compatibility
 
-- **Agent Zero framework:** v2.5+
+- **Agent Zero framework:** v2.16 (developed on v2.5–v2.15; v2.16 compatibility being verified)
 - **`_memory` plugin:** v0.x, v1.0, v1.1, v1.2 (with v0.4.0 recall_patch), and future v1.3+ (patch becomes no-op)
 - **Embedding models:** any (shadow validation in `embedding_swap` adds optional zero-downtime model changes)
 - **OS:** Linux (primary), macOS (best-effort)
