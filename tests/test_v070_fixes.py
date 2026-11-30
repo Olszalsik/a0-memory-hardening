@@ -13,9 +13,8 @@ Each test here pins a defect that shipped and was invisible in production:
    trials passed instead of one.
 4. `DEFAULT_ENABLED` — the gate and the recorder defaulted to True and False
    respectively, which is only latent when a live config.json carries the key.
-5. `coroutine_guard.scan_unawaited_coroutines` — iterated
-   `asyncio.all_tasks()`, which returns Tasks and never bare coroutines, and
-   bailed on the only candidates it saw. Structurally always returned 0.
+5. `coroutine_guard.scan_unawaited_coroutines` — closed CORO_CREATED objects
+   already queued in tasks. Owner-scoped cleanup preserves queued work.
 6. `memorize_canceller.scan_stuck_threads` — read `_mh_started_at`, an
    attribute nothing ever set, so `alive_for` was always 0 and the function
    always returned [].
@@ -198,15 +197,8 @@ def test_per_subdir_default_enabled_is_shared_constant():
 # 5. Coroutine sweep
 # --------------------------------------------------------------------------
 
-def test_coroutine_sweep_closes_never_awaited_coroutine():
-    """A created-but-never-awaited coroutine must actually be found.
-
-    Note the version trap this pins: on CPython 3.12 a fresh coroutine has a
-    NON-None cr_frame and f_lasti == 0, while a FINISHED one has cr_frame
-    None. So the obvious `cr_frame is None` test silently matches only
-    finished coroutines and misses every leak. The implementation uses
-    inspect.getcoroutinestate, which is stable across 3.10-3.13.
-    """
+def test_coroutine_sweep_preserves_unstarted_coroutine_for_its_owner():
+    """A retained fresh coroutine is still usable by its creating caller."""
     from inspect import getcoroutinestate
 
     captured = {}
@@ -227,12 +219,43 @@ def test_coroutine_sweep_closes_never_awaited_coroutine():
 
         captured["closed"] = coroutine_guard.scan_unawaited_coroutines()
         captured["after"] = getcoroutinestate(never_coro)
-        # Keep a reference so GC cannot reap it before the sweep sees it.
-        captured["ref"] = never_coro
+        captured["result"] = await never_coro
 
     asyncio.run(work())
-    assert captured["closed"] >= 1, "a never-awaited coroutine must be detected"
-    assert captured["after"] == "CORO_CLOSED"
+    assert captured["closed"] == 0
+    assert captured["after"] == "CORO_CREATED"
+    assert captured["result"] == 1
+
+
+def test_coroutine_sweep_preserves_scheduled_task_before_first_step():
+    async def work():
+        return "completed"
+
+    async def run():
+        task = asyncio.create_task(work())
+        assert coroutine_guard.scan_unawaited_coroutines() == 0
+        assert await task == "completed"
+
+    asyncio.run(run())
+
+
+def test_explicit_cleanup_preserves_suspended_provider_coroutine():
+    class OpenAIChatCompletion:
+        async def acompletion(self, ready):
+            await ready.wait()
+            return "completed"
+
+    OpenAIChatCompletion.acompletion.__qualname__ = 'OpenAIChatCompletion.acompletion'
+
+    async def run():
+        ready = asyncio.Event()
+        task = asyncio.create_task(OpenAIChatCompletion().acompletion(ready))
+        await asyncio.sleep(0)
+        assert not coroutine_guard.close_inner_coro(task.get_coro())
+        ready.set()
+        assert await task == "completed"
+
+    asyncio.run(run())
 
 
 def test_coroutine_sweep_leaves_running_coroutine_alone():

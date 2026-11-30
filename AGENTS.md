@@ -50,7 +50,8 @@ Helpers that are called from a hook must be non-raising at their boundary too: `
 - **`params_temporary` is wiped every inner iteration; `params_persistent` survives to the end of a monologue.** Streaks, budgets and task handles belong in the latter.
 - **Every helper exposes `reset()`** (or `reset_state`/`reset_instance`). The contract was documented and not kept: `hooks.uninstall` reset 7 of 16 modules, so a disable/enable cycle left an open circuit breaker, stale per-subdir events, a stale quarantine scan and growing auto-recover dicts behind. `uninstall` now walks an explicit list, resetting each independently so one import failure cannot skip the rest. `tests/test_v070_fixes.py` asserts both the per-module entry point and the `hooks.py` coverage list. `extension_class` is the only exemption — it is stateless.
 - **Background scans are bounded and memoised.** `faiss_health` and `quarantine` both cap their walk (`MAX_DIRS`/`MAX_INDEXES`/`MAX_CANDIDATES`) because `usr/memory` is large, user-controlled in depth, and may sit on a bind mount. `faiss_health` memoises its integrity hash on `(mtime_ns, size)` — it used to stream every index in full on every 120 s probe, which is not a heuristic but a guarantee: unchanged mtime and size cannot hash differently.
-- **Never close a coroutine the loop might own.** `coroutine_guard.scan_unawaited_coroutines()` uses `inspect.getcoroutinestate` and only touches `CORO_CREATED` / `CORO_CLOSED`. Do not hand-roll this: on CPython 3.12 a fresh coroutine has a **non-None `cr_frame` and `f_lasti == 0`**, and a *finished* one has `cr_frame is None` — so the intuitive `cr_frame is None` test silently matches only finished coroutines and misses every leak, while `f_lasti == -1` is right on 3.10 and wrong on 3.12.
+- The FAISS health probe covers `usr/memory` and the immediate project directories' `.a0proj/memory` indexes. An isolated project with an index suppresses age warnings for its same-named shared index unless the global memory configuration explicitly selects that shared index. Reports retain the shared index's age and integrity checks and identify its replacement in `superseded_by`.
+- **Coroutine cleanup belongs to its allocating caller.** `CORO_CREATED` includes tasks queued for their first step in any event-loop thread. The global scanner is retained as a zero-returning compatibility hook. `close_inner_coro` accepts an allowlisted, unstarted coroutine after its owner has cancelled and drained task ownership. It preserves suspended coroutines. Job-loop dispatch requires `OWNER_SCOPED_CLEANUP` before calling a cached helper, so an extension refresh also protects instances retaining the old destructive scanner.
 - **Measure thread age by observation, not a magic attribute.** `memorize_canceller.scan_stuck_threads` used `getattr(t, "_mh_started_at", now)`, an attribute nothing ever set, so `alive_for` was always 0 and the function always returned `[]`. It now keeps its own first-seen map keyed by ident and drops entries not seen in the current pass. `is_cancelled()` is **advisory**: nothing inside the memorize task polls it, so it must not be presented as working cooperative cancellation.
 - **`index_gc` eviction races are upstream-inherent.** `Memory.index` is a shared plain dict and `Memory.get` subscripts it directly; the framework's own `Memory.reload()` deletes the same key the same way. Do not add a lock the read path would not honour.
 
@@ -60,12 +61,37 @@ Helpers that are called from a hook must be non-raising at their boundary too: `
 
 ## Verification
 
+The queued-task regression is exercised before yielding to its first step.
+The former heap sweep reproduced `RuntimeError: cannot reuse already awaited
+coroutine` in that case. Verify the retained fresh coroutine can be awaited,
+the queued task completes, and explicit cleanup preserves a suspended provider
+coroutine in `tests/test_v070_fixes.py`.
+
+The 2026-11-20 combined isolated framework run passed 320 tests covering Memory
+Hardening, Model Fallback progress/retry coordination, Chat Shepherd recovery,
+response-stream cadence, background memory and agent core behavior. The test
+worker blocked network connections and writes to the live `/a0` tree. The live
+activation updated retained cleanup functions in three cached helper namespaces,
+preserving existing task frames and the WebUI/G7 process start identities.
+
 - `pytest usr/plugins/memory_hardening/tests` — 97 tests.
 - `pytest usr/plugins/memory_hardening/tests/test_extension_failsafe.py` — the fail-safe contract. Run this after ANY edit to an extension or a helper constant.
 - Confirm the breakers bite: trip one, then check `GET /api/plugins/memory_hardening/stats` shows `recall_gate.counters.skipped` increasing. Before v0.7.0 `breaker.state` could read "open" while nothing was suppressed; the two are now separately visible.
 - `history_clamp` markers must still match `plugins/_memory/prompts/memory.{memories_sum,solutions_sum}.sys.md`. Verified present; if upstream renames those files the clamp becomes a silent no-op.
 - Disable/re-enable the plugin and confirm `/stats` counters are back at zero (`recall_gate`, `history_clamp`, `circuit_breaker`, `quarantine`, `index_gc`, `auto_recover`, `telemetry`).
 - `plugin.yaml` is parsed by `PluginMetadata`, which ignores unknown keys. `author`/`license`/`homepage` were removed in v0.7.0 for that reason; they live in `README.md`.
+
+### Live FAISS verification for `trading_bot_g7`
+
+1. Run `supervisorctl status` inside the Agent Zero container and record the PIDs and uptimes for `run_ui`, `g7_canonical_soak`, `g7_canonical_soak_hl`, `g7_dashboard`, `g7_mcp_server` and `g7_standalone_daemon`. If a rollout needs a restart, first confirm that chat and scheduler work is idle and use the approved WebUI-only restart. On a running deployment, perform the checks below without a restart.
+2. In a fresh authenticated WebUI session, fetch `/api/csrf_token` and send `POST /api/plugins/memory_hardening/stats` with `{}` and the `X-CSRF-Token` header. Confirm `faiss_health.checked_at` is current. In `faiss_health.results`, the active index at `/a0/usr/projects/trading_bot_g7/.a0proj/memory/index.faiss` should have `exists: true` and `hash_ok: true`. The older `/a0/usr/memory/trading_bot_g7/index.faiss` row should point to the active path in `superseded_by`, and its `warning` field should contain no `stale` token even when its age exceeds the configured threshold.
+3. Watch across multiple job-loop ticks. Compare `last_tick` from the authenticated `POST /api/plugins/chat_shepherd/status` and allow enough time for at least two configured Memory Hardening probe intervals. Read `docker logs --since <observation-start-UTC> --timestamps <container>` and look for `FAISS index warning: path=/a0/usr/memory/trading_bot_g7/index.faiss` with a `stale` token. Record the latest Docker timestamp, then fetch the stats again and recheck the service PIDs and uptimes.
+
+With `uvicorn_access_logs_enabled: false`, WebUI requests leave no access-log entries. The WebUI sets the root Python log level to `WARNING`. Memory Hardening logs routine health summaries at `DEBUG` and emits a FAISS warning only when an index probe reports a warning. Docker output can therefore stay quiet while the job loop continues to run.
+
+When the latest Docker timestamp predates the observation window, report that gap and use the fresh `/stats` scan in step 2 to verify the current index state. The legacy row's `warning: null` means that scan found no warning for the row. If `warning` is a string, split it on `|` and check for the exact `stale` token, since the row may carry a separate integrity warning. The `checked_at` field timestamps the on-demand scan. An advancing Chat Shepherd `last_tick` separately confirms job-loop activity.
+
+On 2026-11-14, the WebUI-only restart began at 10:18:38 UTC after two idle checks. The authenticated reports at 10:20:55 and 10:27:00 UTC verified the active index hash and showed the 93.51-day-old index with `superseded_by` set and `warning: null`. Three distinct job-loop ticks were observed over 362 seconds. The Docker log contained no new `stale` warning for the old index through 10:27:11 UTC. The last matching warning preceded the restart at 10:18:07 UTC. All five G7 services kept their PIDs and process start times.
 
 ## Store Submission
 

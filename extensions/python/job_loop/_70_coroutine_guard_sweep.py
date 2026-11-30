@@ -1,13 +1,5 @@
-# Periodic coroutine-hygiene sweep (Phase 4, 2026-07-19).
-#
-# Closes any unawaited coroutines that escaped _model_fallback's own
-# close path, e.g. coroutines cancelled by user extension code that
-# did its own asyncio.wait_for without going through
-# `memory_hardening.helpers.coroutine_guard.close_inner_coro`.
-#
-# Runs once per minute. The scan is O(n) on the running task count,
-# but at idle (no model calls) that count is small (websocket
-# dispatcher, state monitor, a handful of plugin jobs).
+# Compatibility dispatch for owner-scoped coroutine cleanup.
+# A queued coroutine can still report CORO_CREATED before its first step.
 from __future__ import annotations
 
 import logging
@@ -29,10 +21,7 @@ log = logging.getLogger("memory_hardening.coroutine_guard_sweep")
 # job_loop extension point on its own schedule; throttling here keeps
 # the sweep predictable.
 _LAST_SWEEP_AT: float = 0.0
-# scan_unawaited_coroutines() walks gc.get_objects(), i.e. the whole tracked
-# heap. That is far more expensive than the O(all tasks) walk it replaced, so
-# the interval is deliberately generous: leaked coroutines are a slow
-# accumulating leak, not a per-second problem. 300s, not 60s.
+# Retain the existing interval for helper and extension refresh compatibility.
 _SWEEP_INTERVAL_S: float = 300.0
 
 
@@ -44,7 +33,7 @@ def _read_cfg(agent):
 
 
 class CoroutineGuardSweep(Extension):
-    """Periodic best-effort coroutine hygiene sweep.
+    """Compatibility dispatch for owner-scoped coroutine cleanup.
 
     Disabled when ``hardening_enabled`` is False OR when
     ``coroutine_guard_enabled`` (a new Phase-4 key) is explicitly
@@ -62,6 +51,9 @@ class CoroutineGuardSweep(Extension):
         if not cfg.get("hardening_enabled", True):
             return
         if not cfg.get("coroutine_guard_enabled", True):
+            return
+        # A fresh extension may still reference the pre-fix cached helper.
+        if not getattr(cg, "OWNER_SCOPED_CLEANUP", False):
             return
 
         now = time.monotonic()

@@ -124,7 +124,7 @@ Key toggles (all Phase 1+2+3+4 features default ON unless noted):
 - `memorize_hard_cancel_enabled` — cooperative cancel + stuck-thread scan
 - `quarantine_enabled` — auto-archive old indexes (OFF by default)
 - `embedding_swap_enabled` — shadow validation (OFF by default)
-- `coroutine_guard_enabled` — leaked-coro cleanup
+- `coroutine_guard_enabled` — owner-scoped coroutine cleanup compatibility hook
 - `recall_patch_enabled` — restores missing `search_memories` (v0.4.0)
 - `history_clamp_enabled` — clamp memorize/solve util-model history (v0.5.0)
 - `history_clamp_max_chars_override` — positive-int override; null reads from `_model_fallback.memory_memorize_max_chars`

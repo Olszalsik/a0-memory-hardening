@@ -5,9 +5,10 @@ import hashlib
 import logging
 import os
 import time
-from typing import Dict, List
+from itertools import islice
+from typing import Dict
 
-from helpers import files
+from helpers import files, plugins, projects
 
 log = logging.getLogger("memory_hardening.faiss_health")
 
@@ -42,6 +43,43 @@ def _index_paths():
     except Exception as e:
         log.debug("scan failed: %s", e)
     return out
+
+
+def _project_index_paths() -> dict[str, str]:
+    paths = {}
+    try:
+        with os.scandir(projects.get_projects_parent_folder()) as entries:
+            for entry in islice(entries, MAX_DIRS):
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    path = projects.get_project_meta(entry.name, "memory", "index.faiss")
+                    if not os.path.isfile(files.confine_under(entry.path, path)):
+                        continue
+                    files.confine_under(entry.path, path + ".sha256")
+                except (OSError, ValueError):
+                    continue
+                paths[entry.name] = path
+                if len(paths) >= MAX_INDEXES:
+                    break
+    except OSError as exc:
+        log.debug("Project index scan failed: %s", exc)
+    return paths
+
+
+def _replacement_project_index(path, shared_root, project_paths):
+    parent, subdir = os.path.split(os.path.dirname(path))
+    if parent != shared_root or subdir == "default" or subdir not in project_paths:
+        return None
+    try:
+        config = plugins.get_plugin_config("_memory", project_name=subdir)
+        if config and config.get("project_memory_isolation", True):
+            shared_config = plugins.get_plugin_config("_memory") or {}
+            if shared_config.get("agent_memory_subdir") != subdir:
+                return project_paths[subdir]
+    except Exception as exc:
+        log.debug("Could not resolve memory scope for %s: %s", subdir, exc)
+    return None
 
 
 MAX_INDEXES = 200   # cap on index files probed per pass
@@ -99,7 +137,7 @@ def reset() -> None:
     _HASH_CACHE.clear()
 
 
-def probe_one(path, min_size_bytes=1024, max_age_days=90):
+def probe_one(path, min_size_bytes=1024, max_age_days=90, *, check_age=True):
     info = {
         "path": path,
         "exists": False,
@@ -119,7 +157,7 @@ def probe_one(path, min_size_bytes=1024, max_age_days=90):
             info["warning"] = "too_small"
         # v0.6.0: staleness uses the configured max_age_days (was a
         # hardcoded 365 that contradicted probe_all's 90-day default).
-        if info["age_days"] is not None and info["age_days"] > max_age_days:
+        if check_age and info["age_days"] > max_age_days:
             info["warning"] = (info["warning"] or "") + "|stale"
         hash_path = path + ".sha256"
         if os.path.exists(hash_path):
@@ -141,13 +179,24 @@ def probe_one(path, min_size_bytes=1024, max_age_days=90):
 
 
 def probe_all(*, min_size_bytes=1024, max_age_days=90):
-    paths = _index_paths()
-    results = [
-        probe_one(p, min_size_bytes=min_size_bytes, max_age_days=max_age_days)
-        for p in paths
-    ]
+    projects_by_name = _project_index_paths()
+    shared_root = files.get_abs_path("usr/memory")
+    paths = dict.fromkeys([*projects_by_name.values(), *_index_paths()])
+    results = []
+    for path in islice(paths, MAX_INDEXES):
+        replacement = _replacement_project_index(path, shared_root, projects_by_name)
+        row = probe_one(
+            path, min_size_bytes=min_size_bytes, max_age_days=max_age_days,
+            check_age=replacement is None,
+        )
+        if replacement:
+            row["superseded_by"] = replacement
+        results.append(row)
     warnings = [r for r in results if r["warning"]]
-    stale = [r for r in results if r["age_days"] is not None and r["age_days"] > max_age_days]
+    stale = [
+        r for r in results if not r.get("superseded_by")
+        and r["age_days"] is not None and r["age_days"] > max_age_days
+    ]
     return {
         "checked_at": time.time(),
         "count": len(results),
